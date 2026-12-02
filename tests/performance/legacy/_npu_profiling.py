@@ -1,5 +1,6 @@
 """Shared Ascend-NPU profiling helpers for the ported legacy MFU tests."""
 
+import csv
 import os
 
 

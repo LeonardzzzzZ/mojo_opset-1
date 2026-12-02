@@ -312,7 +312,10 @@ def test_flex_attention_mfu(
         experimental_config=experimental_config,
         on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(prof_dir),
     ) as prof:
-        for _ in range(12):
+        # 13 iterations complete the scheduling cycle: skip_first=1 + wait=1
+        # + warmup=1 + active=10, avoiding the "Stop profiler while current
+        # state is RECORD_AND_SAVE" warning on an unfinished cycle.
+        for _ in range(13):
             out = forward()
             _sync()
             # Flush L2 with unrelated traffic (2 x ~112MB), simulating whole-network calls.
