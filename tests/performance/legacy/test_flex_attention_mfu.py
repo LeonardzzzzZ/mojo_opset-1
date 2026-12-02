@@ -2,13 +2,15 @@
 
 Ported from the legacy repository's
 ``mojo_opset/tests/perf/test_flex_attention_mfu.py`` (branch ``hw/950-perf``).
-The legacy ``mojo_flex_attention`` call plus the ttx block-mask helpers map
-onto ``functions.flex_attention`` with a ``BlockMask`` built through
-``torch.nn.attention.flex_attention.create_block_mask``; the mask_mod closures
-are preserved verbatim from the legacy accuracy suite. The per-kernel MFU
-analysis is preserved, and the tracked Triton kernel names are unchanged in
-the new package. The legacy "ascendc" comparison path (ttx SDPA with a dense
-mask) is not ported; see the legacy README.
+The legacy ``mojo_flex_attention`` call maps onto ``functions.flex_attention``
+with a ``BlockMask`` built through the package helper
+``mojo_opset.utils.flex_attention_mask.create_flex_block_mask`` (streaming
+stripe construction with bounded HBM, the same helper the repo's own
+accuracy suite uses). The mask_mod closures follow the repository's current
+definitions so the measured cases match the shipped kernels. The per-kernel
+MFU analysis is preserved, and the tracked Triton kernel names are unchanged
+in the new package. The legacy "ascendc" comparison path (ttx SDPA with a
+dense mask) is not ported; see the legacy README.
 """
 
 import gc
@@ -18,6 +20,7 @@ import pytest
 import torch
 
 from mojo_opset import functions
+from mojo_opset.utils.flex_attention_mask import create_flex_block_mask
 
 from tests.performance.legacy._npu_profiling import kernel_avg_times
 from tests.performance.legacy._npu_profiling import write_profile_caseid
@@ -44,13 +47,16 @@ KERNEL_NUM_ELEMENTS = {
 SEED = 0
 FULL_MASK_MODALITIES = ("image_gen", "image_vae")
 
+# Row stripe for the dense-mask element count: 4096 x 52000 bool = ~213MB.
+COUNT_STRIPE_ROWS = 4096
+
 
 # ============================================================================
-# Problem builders (ported verbatim from the legacy accuracy helpers)
+# Problem builders (aligned with tests/functions/test_flex_attention.py)
 # ============================================================================
 
 
-def _build_modality_indicators(data_length, data_input_type, image_modalities):
+def _build_modality_indicators(data_length, data_input_type, image_modalities, device):
     indicator = []
     iidx = 1
     for sample_types, sample_lens in zip(data_input_type, data_length):
@@ -60,10 +66,10 @@ def _build_modality_indicators(data_length, data_input_type, image_modalities):
                 iidx += 1
             else:
                 indicator.append(torch.full((sample_len,), -1, dtype=torch.long))
-    return torch.cat(indicator)
+    return torch.cat(indicator).to(device)
 
 
-def _build_video_indicators(frame_lens):
+def _build_video_indicators(frame_lens, device):
     segment_ids, doc_start, video_ids, frame_ids, modality = [], [], [], [], []
     sample_start = 0
     next_video_id = 0
@@ -79,11 +85,11 @@ def _build_video_indicators(frame_lens):
                 modality.append(torch.full((frame_len,), cur_video_id + 1, dtype=torch.long))
         sample_start += sum(sum(fl) for fl in sample_videos)
     return {
-        "segment_ids": torch.cat(segment_ids),
-        "doc_start": torch.cat(doc_start),
-        "video_ids": torch.cat(video_ids),
-        "frame_ids": torch.cat(frame_ids),
-        "modality": torch.cat(modality),
+        "segment_ids": torch.cat(segment_ids).to(device),
+        "doc_start": torch.cat(doc_start).to(device),
+        "video_ids": torch.cat(video_ids).to(device),
+        "frame_ids": torch.cat(frame_ids).to(device),
+        "modality": torch.cat(modality).to(device),
     }
 
 
@@ -97,22 +103,22 @@ def build_problem(batch, q_heads, kv_heads, head_dim, data_lens, data_types, sli
     )
     doc_start = torch.repeat_interleave(cu_seqlens[:-1], cu_seqlens.diff()).to(torch.long)
 
-    q = torch.rand(batch, q_heads, total_s, head_dim, dtype=dtype)
-    k = torch.rand(batch, kv_heads, total_s, head_dim, dtype=dtype)
-    v = torch.rand(batch, kv_heads, total_s, head_dim, dtype=dtype)
+    q = torch.rand(batch, q_heads, total_s, head_dim, dtype=dtype, device=device)
+    k = torch.rand(batch, kv_heads, total_s, head_dim, dtype=dtype, device=device)
+    v = torch.rand(batch, kv_heads, total_s, head_dim, dtype=dtype, device=device)
 
     if mask_type in ("video_stair", "stair"):
-        meta = _build_video_indicators(data_types)
-        problem = {"segment_ids": meta["segment_ids"].to(device), "doc_start": meta["doc_start"].to(device),
-                   "video_ids": meta["video_ids"].to(device), "frame_ids": meta["frame_ids"].to(device),
-                   "modality": meta["modality"].to(device)}
+        meta = _build_video_indicators(data_types, device)
+        problem = {"segment_ids": meta["segment_ids"], "doc_start": meta["doc_start"],
+                   "video_ids": meta["video_ids"], "frame_ids": meta["frame_ids"],
+                   "modality": meta["modality"]}
     else:
-        modality = _build_modality_indicators(data_lens, data_types, FULL_MASK_MODALITIES)
-        problem = {"segment_ids": segment_ids.long().to(device), "modality": modality.to(device),
+        modality = _build_modality_indicators(data_lens, data_types, FULL_MASK_MODALITIES, device)
+        problem = {"segment_ids": segment_ids.long().to(device), "modality": modality,
                    "doc_start": doc_start.to(device)}
     problem.update(
         {
-            "q": q.to(device), "k": k.to(device), "v": v.to(device),
+            "q": q, "k": k, "v": v,
             "cu_seqlens": cu_seqlens.to(device), "total_s": total_s,
             "sliding_window": sliding_window, "global_window": global_window,
             "num_q_heads": q_heads, "num_kv_heads": kv_heads, "head_dim": head_dim,
@@ -122,7 +128,7 @@ def build_problem(batch, q_heads, kv_heads, head_dim, data_lens, data_types, sli
 
 
 # ============================================================================
-# Mask functions (verbatim from the legacy accuracy suite)
+# Mask functions (aligned with tests/functions/test_flex_attention.py)
 # ============================================================================
 
 
@@ -137,9 +143,12 @@ def make_mask_mod(mask_type, problem):
         def mask_mod(b, h, q_idx, kv_idx):
             same_doc = segment_ids[q_idx] == segment_ids[kv_idx]
             causal = q_idx >= kv_idx
-            local = causal & ((q_idx - kv_idx) <= window)
+            local = causal & (q_idx - kv_idx <= window)
             glob = causal & (kv_idx >= doc_start[q_idx]) & (kv_idx < doc_start[q_idx] + global_window)
-            return same_doc & (local | glob)
+            sparse = same_doc & (local | glob)
+            is_img = modality[q_idx] > 0
+            same_img = is_img & (modality[q_idx] == modality[kv_idx])
+            return sparse | same_img
 
     elif mask_type == "full":
         def mask_mod(b, h, q_idx, kv_idx):
@@ -181,10 +190,21 @@ def make_mask_mod(mask_type, problem):
     return mask_mod
 
 
-def dense_mask_from(mask_mod, total_s):
-    """Evaluate the mask over the full index grid (legacy n_element source)."""
-    idx = torch.arange(total_s)
-    return mask_mod(None, None, idx[:, None], idx[None, :])
+def count_dense_mask_elements(mask_mod, total_s, device, stripe_rows=COUNT_STRIPE_ROWS):
+    """Count kept elements of the dense mask in on-device row stripes.
+
+    All legacy cases are batch=1 with head-independent masks, so evaluating
+    (0, 0, q_idx, kv_idx) per stripe is exact. Stripes keep peak memory
+    bounded instead of materialising the full [total_s, total_s] grid, and
+    indices share the device of the captured indicator tensors.
+    """
+    kv_idx = torch.arange(total_s, device=device, dtype=torch.int64)[None, :]
+    total = 0
+    for start in range(0, total_s, stripe_rows):
+        rows = min(stripe_rows, total_s - start)
+        q_idx = torch.arange(start, start + rows, device=device, dtype=torch.int64)[:, None]
+        total += int(mask_mod(0, 0, q_idx, kv_idx).sum().item())
+    return total
 
 
 # ============================================================================
@@ -256,7 +276,7 @@ def test_flex_attention_mfu(
     )
     mask_mod = make_mask_mod(mask_type, problem)
     total_s = problem["total_s"]
-    n_element = int(dense_mask_from(mask_mod, total_s).sum().item())
+    n_element = count_dense_mask_elements(mask_mod, total_s, device)
     print(f"[Flex MFU] mask={mask_type}, n_element={n_element}")
 
     gc.collect()
@@ -268,8 +288,8 @@ def test_flex_attention_mfu(
     # Legacy backward gradient scale for the mean-reduced output.
     return_grid = torch.tensor(520000, dtype=q.dtype, device=device)
 
-    block_mask = torch.nn.attention.flex_attention.create_block_mask(
-        mask_mod, B=batch, H=None, Q_LEN=total_s, KV_LEN=total_s, device=device
+    block_mask = create_flex_block_mask(
+        mask_mod, B=1, H=1, Q_LEN=total_s, KV_LEN=total_s, device=device, BLOCK_SIZE=128
     )
     _sync = torch.npu.synchronize
 
